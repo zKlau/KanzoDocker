@@ -1,0 +1,84 @@
+services:
+  kanzo:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM rust:1-slim-bookworm AS build
+        RUN cargo install kanzo --root /out --locked
+
+        FROM debian:bookworm-slim
+        RUN apt-get update \
+            && apt-get install -y --no-install-recommends ca-certificates git \
+            && rm -rf /var/lib/apt/lists/*
+        COPY --from=build /out/bin/kanzo /usr/local/bin/kanzo
+        ENV KANZO_HOME=/data
+        RUN <<'EOF'
+        cat > /usr/local/bin/start <<'SCRIPT'
+        #!/bin/sh
+        config="$$KANZO_HOME/config.toml"
+        mkdir -p "$$KANZO_HOME"
+        touch "$$config"
+        sed -i '/^listen *=/d;/^mcp_http *=/d' "$$config"
+        { printf 'listen = "0.0.0.0"\nmcp_http = true\n'; cat "$$config"; } > "$$config.new"
+        mv "$$config.new" "$$config"
+        exec kanzo --no-open --port 4242
+        SCRIPT
+        chmod +x /usr/local/bin/start
+        EOF
+        CMD ["start"]
+    restart: unless-stopped
+    volumes:
+      - kanzo-data:/data
+
+  proxy:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM caddy:2-alpine
+        COPY <<'CADDYFILE' /etc/caddy/Caddyfile
+        {
+            auto_https off
+        }
+        :80 {
+            @mcp path /mcp /mcp/*
+
+            handle @mcp {
+                @authed header Authorization "Bearer {$$KANZO_TOKEN}"
+                handle @authed {
+                    reverse_proxy kanzo:4242 {
+                        header_up Host localhost:4242
+                    }
+                }
+                respond "unauthorized" 401
+            }
+
+            handle {
+                basic_auth {
+                    {$$KANZO_USER} {$$KANZO_HASH}
+                }
+                reverse_proxy kanzo:4242 {
+                    header_up Host localhost:4242
+                    header_up Origin "^https?://{$$KANZO_DOMAIN}$$" "http://localhost:4242"
+                }
+            }
+        }
+        CADDYFILE
+        COPY --chmod=755 <<'SCRIPT' /usr/local/bin/start-proxy
+        #!/bin/sh
+        export KANZO_HASH="$$(caddy hash-password --plaintext "$$KANZO_PASSWORD")"
+        exec caddy run --config /etc/caddy/Caddyfile
+        SCRIPT
+        CMD ["start-proxy"]
+    restart: unless-stopped
+    depends_on:
+      - kanzo
+    environment:
+      KANZO_DOMAIN: ${KANZO_DOMAIN:-kanzo.zklau.com}
+      KANZO_USER: ${KANZO_USER:?set KANZO_USER}
+      KANZO_PASSWORD: ${KANZO_PASSWORD:?set KANZO_PASSWORD}
+      KANZO_TOKEN: ${KANZO_TOKEN:?set KANZO_TOKEN}
+    ports:
+      - "${KANZO_PUBLIC_PORT:-8762}:80"
+
+volumes:
+  kanzo-data:
